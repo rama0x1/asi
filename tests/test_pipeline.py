@@ -431,6 +431,135 @@ def test_pipeline_with_horde_ac_control_smoke() -> None:
     assert smoke.q_values_shape == (4, 2)
 
 
+def _terminating_horde_ac_config() -> AlbertaPipelineConfig:
+    """Horde actor-critic control with a bootstrapping value head and live traces."""
+    return AlbertaPipelineConfig(
+        features=Step2FeatureConfig.identity(observation_dim=3),
+        horde=Step3HordeConfig(
+            gammas=(0.9, 0.5),
+            lamdas=(0.0, 0.0),
+            hidden_sizes=(),
+            step_size=0.05,
+        ),
+        control=Step4SARSAConfig(n_actions=2, hidden_sizes=()),
+        horde_ac=HordeActorCriticPipelineConfig(
+            n_actions=2,
+            actor_step_size=0.05,
+            actor_lamda=0.8,
+            value_head_index=0,
+        ),
+        control_mode="horde_ac",
+    )
+
+
+_TERMINAL_OBSERVATION = jnp.asarray([0.1, 0.3, -0.2], dtype=jnp.float32)
+_TERMINAL_REWARD = jnp.asarray(0.5, dtype=jnp.float32)
+_TERMINAL_CUMULANTS = jnp.asarray([0.5, -0.2], dtype=jnp.float32)
+_TERMINAL_INITIAL_OBSERVATION = jnp.asarray([0.2, -0.1, 0.4], dtype=jnp.float32)
+
+
+def test_pipeline_horde_ac_cuts_value_bootstrap_at_termination() -> None:
+    """``terminated=1`` must remove the value head's bootstrap and clear actor traces.
+
+    The SARSA control path already forwards ``terminated`` into the Step 4
+    update, which skips bootstrapping and zeroes the eligibility traces at a
+    terminal transition.  The Horde actor-critic path must do the same through
+    ``HordeActorCriticAgent.update(discount=...)``; otherwise a terminal
+    transition is learned as if the episode continued.
+
+    The assertions pin the terminal target to the reward alone *and* require
+    the continuing target to differ at these parameters, so the test cannot
+    pass by coincidence.
+    """
+    config = _terminating_horde_ac_config()
+    pipeline = make_alberta_pipeline(config)
+    assert config.horde_ac is not None
+    value_index = config.horde_ac.value_head_index
+    state = pipeline.init(jr.key(0), _TERMINAL_INITIAL_OBSERVATION)
+
+    continuing = pipeline.update(
+        state,
+        _TERMINAL_OBSERVATION,
+        _TERMINAL_REWARD,
+        jnp.asarray(0.0, dtype=jnp.float32),
+        _TERMINAL_CUMULANTS,
+    )
+    terminal = pipeline.update(
+        state,
+        _TERMINAL_OBSERVATION,
+        _TERMINAL_REWARD,
+        jnp.asarray(1.0, dtype=jnp.float32),
+        _TERMINAL_CUMULANTS,
+    )
+
+    reward = float(_TERMINAL_REWARD)
+    # The continuing transition really does bootstrap here, so the two targets
+    # are required to disagree: a no-op fix cannot satisfy both assertions.
+    assert float(continuing.horde_td_targets[value_index]) != pytest.approx(
+        reward, abs=1e-4
+    )
+    # Terminal value target is the reward alone: r + 0 * V(s').
+    assert float(terminal.horde_td_targets[value_index]) == pytest.approx(
+        reward, abs=1e-6
+    )
+    assert float(terminal.control_td_error) != pytest.approx(
+        float(continuing.control_td_error), abs=1e-4
+    )
+
+    # The actor trace decays with ``discount * actor_lamda``; a terminal
+    # transition must leave nothing behind for the next episode.
+    assert (
+        float(jnp.max(jnp.abs(continuing.state.control_state.actor_trace_weights)))
+        > 0.0
+    )
+    chex.assert_trees_all_close(
+        terminal.state.control_state.actor_trace_weights,
+        jnp.zeros_like(terminal.state.control_state.actor_trace_weights),
+    )
+    chex.assert_trees_all_close(
+        terminal.state.control_state.actor_trace_bias,
+        jnp.zeros_like(terminal.state.control_state.actor_trace_bias),
+    )
+
+    # Auxiliary GVF demons keep their own fixed gamma across the boundary.
+    assert float(terminal.horde_td_targets[1]) == pytest.approx(
+        float(continuing.horde_td_targets[1]), abs=1e-6
+    )
+
+
+def test_pipeline_horde_ac_non_terminal_step_is_unchanged() -> None:
+    """``terminated=0`` reduces exactly to the undiscounted actor-critic update."""
+    config = _terminating_horde_ac_config()
+    pipeline = make_alberta_pipeline(config)
+    state = pipeline.init(jr.key(0), _TERMINAL_INITIAL_OBSERVATION)
+
+    continuing = pipeline.update(
+        state,
+        _TERMINAL_OBSERVATION,
+        _TERMINAL_REWARD,
+        jnp.asarray(0.0, dtype=jnp.float32),
+        _TERMINAL_CUMULANTS,
+    )
+
+    agent = pipeline.control
+    reference = agent.update(
+        state.control_state.replace(critic_state=state.horde_state),
+        _TERMINAL_REWARD,
+        _TERMINAL_OBSERVATION,
+        auxiliary_cumulants=_TERMINAL_CUMULANTS[1:],
+    )
+
+    chex.assert_trees_all_equal(
+        continuing.horde_td_targets, reference.critic_result.td_targets
+    )
+    chex.assert_trees_all_equal(
+        continuing.horde_td_errors, reference.critic_result.td_errors
+    )
+    chex.assert_trees_all_equal(continuing.q_values, reference.policy)
+    chex.assert_trees_all_equal(continuing.control_td_error, reference.td_error)
+    chex.assert_trees_all_equal(continuing.state.control_state, reference.state)
+
+
 def test_pipeline_with_associative_step2_smoke() -> None:
     """Associative Step 2 exposes finite probability features and updates."""
     config = _small_associative_config()

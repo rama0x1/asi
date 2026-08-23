@@ -1442,7 +1442,11 @@ class AlbertaPipeline:
             state: Current pipeline state.
             observation: Next raw observation.
             reward: Scalar transition reward.
-            terminated: Scalar termination flag (``0.0`` or ``1.0``).
+            terminated: Scalar termination flag (``0.0`` or ``1.0``). A
+                terminal transition removes the control value function's
+                bootstrap and clears its eligibility traces under both
+                ``control_mode`` settings. Step 3's GVF demons keep their own
+                configured gammas across the boundary.
             horde_cumulants: Optional explicit Step 3 cumulants of shape
                 ``(n_demons,)``. When omitted, the configured cumulant
                 function, or the default observation-channel cumulant function,
@@ -1573,11 +1577,24 @@ class AlbertaPipeline:
                 dtype=jnp.int32,
             )
             auxiliary_cumulants = horde_cumulants[aux_indices] if aux_indices.size else None
+            # ``terminated`` must cut the value head's bootstrap and clear the
+            # actor trace, exactly as the SARSA control path already does. A
+            # nonterminal step passes the value demon's configured gamma, which
+            # is the same discount ``HordeActorCriticAgent.update`` applies when
+            # ``discount`` is omitted, so this reduces bit-for-bit to the
+            # previous behavior. Auxiliary GVF demons keep their own gammas.
+            value_gamma = self._horde.horde_spec.gammas[value_index]
+            control_discount = jnp.where(
+                terminated == 0.0,
+                value_gamma,
+                jnp.zeros_like(value_gamma),
+            )
             ac_result = ac.update(
                 ac_state,
                 reward,
                 features,
                 auxiliary_cumulants=auxiliary_cumulants,
+                discount=control_discount,
             )
             new_control_state: SARSAState | HordeActorCriticState = ac_result.state
             q_values_or_policy = ac_result.policy

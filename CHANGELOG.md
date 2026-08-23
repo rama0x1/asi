@@ -81,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Honored `terminated` on the `AlbertaPipeline` `control_mode="horde_ac"`
+  control path. The Horde actor-critic branch called
+  `HordeActorCriticAgent.update` without the `discount` argument, so a terminal
+  transition still bootstrapped `gamma * V(s')` into the value head's TD target
+  and still carried the actor eligibility trace forward — the documented
+  `terminated` flag had no effect at all on that path, while the SARSA path
+  honored it. Nonterminal steps are unchanged bit for bit.
 - Canonicalized discounted-SARSA lifecycle timers at the exact-dispatch
   reference-control boundary. The first compiled update can no longer grow
   persistent numeric state by promoting two host floats into JAX leaves, so
